@@ -18,19 +18,48 @@ frontend_port = config.get_int("frontendPort") or 80
 backend_port = config.get_int("backendPort") or 8080
 frontend_health_path = config.get("frontendHealthPath") or "/"
 backend_health_path = config.get("backendHealthPath") or "/"
+# ARN of an ACM certificate in this region. When set, the ALB terminates TLS on
+# 443 and port 80 redirects to HTTPS. When unset, the ALB serves plain HTTP.
+certificate_arn = config.get("certificateArn")
 
 # --- Image bucket ------------------------------------------------------------
 # Private bucket for product images. The backend reads/writes it through its
 # instance role; browsers upload via presigned URLs (hence the CORS rule).
 image_bucket = s3.Bucket("panneau-images", force_destroy=False)
 
-s3.BucketPublicAccessBlock(
+image_bucket_public_access_block = s3.BucketPublicAccessBlock(
     "panneau-images-public-access-block",
     bucket=image_bucket.id,
     block_public_acls=True,
     block_public_policy=True,
     ignore_public_acls=True,
     restrict_public_buckets=True,
+)
+
+# Deny any request that does not use TLS (a Deny, so it grants no access).
+# Applied after the public access block so the two do not race.
+s3.BucketPolicy(
+    "panneau-images-tls-only",
+    bucket=image_bucket.id,
+    policy=pulumi.Output.json_dumps(
+        {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Sid": "DenyInsecureTransport",
+                    "Effect": "Deny",
+                    "Principal": "*",
+                    "Action": "s3:*",
+                    "Resource": [
+                        image_bucket.arn,
+                        pulumi.Output.concat(image_bucket.arn, "/*"),
+                    ],
+                    "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+                }
+            ],
+        }
+    ),
+    opts=pulumi.ResourceOptions(depends_on=[image_bucket_public_access_block]),
 )
 
 s3.BucketServerSideEncryptionConfiguration(
@@ -53,19 +82,6 @@ s3.BucketVersioning(
     ),
 )
 
-s3.BucketCorsConfiguration(
-    "panneau-images-cors",
-    bucket=image_bucket.id,
-    cors_rules=[
-        s3.BucketCorsConfigurationCorsRuleArgs(
-            allowed_methods=["GET", "PUT", "POST"],
-            allowed_origins=["*"],
-            allowed_headers=["*"],
-            max_age_seconds=3000,
-        )
-    ],
-)
-
 pulumi.export("image_bucket_name", image_bucket.id)
 
 # --- Network -----------------------------------------------------------------
@@ -75,16 +91,25 @@ default_subnets = ec2.get_subnets(
     filters=[ec2.GetSubnetsFilterArgs(name="vpc-id", values=[default_vpc.id])]
 )
 
-# Load balancer: HTTP from the internet.
+# Load balancer: HTTP (and HTTPS when a certificate is configured) from the
+# internet. The description is unchanged to avoid forcing a replacement.
+alb_ingress = [
+    ec2.SecurityGroupIngressArgs(
+        protocol="tcp", from_port=80, to_port=80, cidr_blocks=["0.0.0.0/0"]
+    )
+]
+if certificate_arn:
+    alb_ingress.append(
+        ec2.SecurityGroupIngressArgs(
+            protocol="tcp", from_port=443, to_port=443, cidr_blocks=["0.0.0.0/0"]
+        )
+    )
+
 alb_sg = ec2.SecurityGroup(
     "panneau-alb-sg",
     description="Panneau ALB: HTTP from the internet",
     vpc_id=default_vpc.id,
-    ingress=[
-        ec2.SecurityGroupIngressArgs(
-            protocol="tcp", from_port=80, to_port=80, cidr_blocks=["0.0.0.0/0"]
-        )
-    ],
+    ingress=alb_ingress,
     egress=[
         ec2.SecurityGroupEgressArgs(
             protocol="-1", from_port=0, to_port=0, cidr_blocks=["0.0.0.0/0"]
@@ -175,19 +200,52 @@ backend_tg = lb.TargetGroup(
 )
 
 # Default route goes to the frontend; /api/* goes to the backend.
-http_listener = lb.Listener(
-    "panneau-http",
-    load_balancer_arn=alb.arn,
-    port=80,
-    protocol="HTTP",
-    default_actions=[
-        lb.ListenerDefaultActionArgs(type="forward", target_group_arn=frontend_tg.arn)
-    ],
-)
+if certificate_arn:
+    # Port 80 only redirects to HTTPS; traffic is served by the 443 listener.
+    http_listener = lb.Listener(
+        "panneau-http",
+        load_balancer_arn=alb.arn,
+        port=80,
+        protocol="HTTP",
+        default_actions=[
+            lb.ListenerDefaultActionArgs(
+                type="redirect",
+                redirect=lb.ListenerDefaultActionRedirectArgs(
+                    port="443", protocol="HTTPS", status_code="HTTP_301"
+                ),
+            )
+        ],
+    )
+    main_listener = lb.Listener(
+        "panneau-https",
+        load_balancer_arn=alb.arn,
+        port=443,
+        protocol="HTTPS",
+        certificate_arn=certificate_arn,
+        ssl_policy="ELBSecurityPolicy-TLS13-1-2-2021-06",
+        default_actions=[
+            lb.ListenerDefaultActionArgs(
+                type="forward", target_group_arn=frontend_tg.arn
+            )
+        ],
+    )
+else:
+    http_listener = lb.Listener(
+        "panneau-http",
+        load_balancer_arn=alb.arn,
+        port=80,
+        protocol="HTTP",
+        default_actions=[
+            lb.ListenerDefaultActionArgs(
+                type="forward", target_group_arn=frontend_tg.arn
+            )
+        ],
+    )
+    main_listener = http_listener
 
 api_rule = lb.ListenerRule(
     "panneau-api-rule",
-    listener_arn=http_listener.arn,
+    listener_arn=main_listener.arn,
     priority=10,
     actions=[
         lb.ListenerRuleActionArgs(type="forward", target_group_arn=backend_tg.arn)
@@ -199,7 +257,32 @@ api_rule = lb.ListenerRule(
     ],
 )
 
-pulumi.export("website_url", pulumi.Output.concat("http://", alb.dns_name))
+pulumi.export(
+    "website_url",
+    pulumi.Output.concat("https://" if certificate_arn else "http://", alb.dns_name),
+)
+
+# Browsers upload images with presigned URLs, so the bucket needs CORS, but only
+# for the site's own origin(s). Set `imageCorsAllowedOrigins` (a list) when the
+# site is served from a custom domain; the default is the ALB's DNS name.
+image_cors_origins: pulumi.Input[list[str]] = config.get_object(
+    "imageCorsAllowedOrigins"
+) or pulumi.Output.all(alb.dns_name).apply(
+    lambda args: [f"http://{args[0]}", f"https://{args[0]}"]
+)
+
+s3.BucketCorsConfiguration(
+    "panneau-images-cors",
+    bucket=image_bucket.id,
+    cors_rules=[
+        s3.BucketCorsConfigurationCorsRuleArgs(
+            allowed_methods=["GET", "PUT", "POST"],
+            allowed_origins=image_cors_origins,
+            allowed_headers=["*"],
+            max_age_seconds=3000,
+        )
+    ],
+)
 
 
 # --- Compute: frontend and backend Auto Scaling Groups -----------------------
@@ -339,7 +422,7 @@ docker run -d --restart always --name {name} -p {port}:{port} {env_flags} {image
         # A target group must be attached to a load balancer (via a listener
         # or listener rule) before an ASG can register instances with it;
         # otherwise AWS fails "Validating load balancer configuration".
-        opts=pulumi.ResourceOptions(depends_on=[http_listener, api_rule]),
+        opts=pulumi.ResourceOptions(depends_on=[main_listener, api_rule]),
     )
 
     # Scale out/in to keep average CPU around 60%.
@@ -370,7 +453,7 @@ docker run -d --restart always --name {name} -p {port}:{port} {env_flags} {image
             target_value=requests_per_instance,
         ),
         # The target group must be attached to the ALB before this metric exists.
-        opts=pulumi.ResourceOptions(depends_on=[http_listener, api_rule]),
+        opts=pulumi.ResourceOptions(depends_on=[main_listener, api_rule]),
     )
 
     return group
