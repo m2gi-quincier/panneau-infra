@@ -336,6 +336,10 @@ docker run -d --restart always --name {name} -p {port}:{port} {env_flags} {image
                 key="Name", value=f"panneau-{name}", propagate_at_launch=True
             )
         ],
+        # A target group must be attached to a load balancer (via a listener
+        # or listener rule) before an ASG can register instances with it;
+        # otherwise AWS fails "Validating load balancer configuration".
+        opts=pulumi.ResourceOptions(depends_on=[http_listener, api_rule]),
     )
 
     # Scale out/in to keep average CPU around 60%.
