@@ -90,3 +90,12 @@
  - GitHub Issues: https://github.com/pulumi/pulumi/issues
 
  Contributions and feedback are always welcome!
+
+ ## Stacks
+
+ The entry point (`__main__.py`) selects the program by stack name:
+
+ - `dev` runs `dev_stack.py` (sample bucket and Docker VM).
+ - `panneau` runs `panneau_stack.py`: an e-commerce stack with a private S3 image bucket, an internet-facing Application Load Balancer, and auto-scaled frontend and backend Auto Scaling Groups (`/api/*` is routed to the backend).
+
+ Optional `panneau` config keys (all have defaults): `frontendImage`, `backendImage`, `frontendPort`, `backendPort`, `frontendHealthPath`, `backendHealthPath`, `frontendInstanceType`, `backendInstanceType`, `frontendMinSize`, `frontendMaxSize`, `backendMinSize`, `backendMaxSize`, `requestsPerInstance`.
